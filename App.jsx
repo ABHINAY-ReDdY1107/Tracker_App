@@ -6,7 +6,7 @@ import {
   BarChart3, ShieldCheck, UserRound, CheckCircle2
 } from 'lucide-react'
 import { onAuthStateChanged, signInWithPopup, signOut } from 'firebase/auth'
-import { doc, getDoc, onSnapshot, setDoc, serverTimestamp } from 'firebase/firestore'
+import { deleteField, doc, onSnapshot, setDoc, serverTimestamp } from 'firebase/firestore'
 import { auth, db, googleProvider, configured } from './firebase'
 
 const todayKey = () => {
@@ -33,6 +33,25 @@ const normalizeSections = (sections) => {
   return existing.some(section => section.id === 'reading') ? existing : [...existing, defaultSections.find(section => section.id === 'reading')]
 }
 
+const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value) && !(value instanceof Date)
+const hasChanges = (value) => isPlainObject(value) ? Object.keys(value).length > 0 : value !== undefined
+const diffForMerge = (before, after) => {
+  if (isPlainObject(after)) {
+    const result = {}
+    const keys = new Set([...Object.keys(isPlainObject(before) ? before : {}), ...Object.keys(after)])
+    for (const key of keys) {
+      if (!Object.prototype.hasOwnProperty.call(after, key)) result[key] = deleteField()
+      else {
+        const value = diffForMerge(before?.[key], after[key])
+        if (hasChanges(value)) result[key] = value
+      }
+    }
+    return result
+  }
+  if (JSON.stringify(before) === JSON.stringify(after)) return undefined
+  return after
+}
+
 export default function App() {
   const [user,setUser] = useState(null)
   const [authLoading,setAuthLoading] = useState(true)
@@ -48,8 +67,26 @@ export default function App() {
   const [newSection,setNewSection] = useState('')
   const [showAdd,setShowAdd] = useState(false)
   const [backupMessage,setBackupMessage] = useState('')
-  const remoteUpdate = useRef(false)
+  const currentData = useRef(data)
+  const writeVersion = useRef(0)
   const fileInput = useRef(null)
+
+  const persistChanges = (before, after) => {
+    if (!user || !cloudReady || !db) return
+    const changes = diffForMerge(before, after)
+    if (!isPlainObject(changes) || !Object.keys(changes).length) return
+    const version = ++writeVersion.current
+    setSyncState('syncing')
+    const ref = doc(db,'users',user.uid,'tracker','main')
+    // Do not await or debounce writes: Firestore queues them in its persistent
+    // local cache and preserves their order while offline.
+    setDoc(ref,{...changes,updatedAt:serverTimestamp()},{merge:true}).then(() => {
+        if (writeVersion.current === version) setSyncState('saved')
+      }).catch(e => {
+        setSyncState('error')
+        setError(`Sync failed: ${e.message}`)
+    })
+  }
 
   useEffect(() => {
     if (!configured) { setAuthLoading(false); return }
@@ -65,8 +102,13 @@ export default function App() {
     const unsub = onSnapshot(ref, async (snap) => {
       try {
         if (firstSnapshot) {
+          // A cache miss is not proof that the server document is missing. On a
+          // newly opened device, wait for the server before initializing it.
+          if (!snap.exists() && snap.metadata.fromCache) return
           firstSnapshot = false
+          let initializingDocument = false
           if (!snap.exists()) {
+            initializingDocument = true
             // One-time, non-destructive import from the legacy browser storage.
             const legacy = {
               gymDays: safeObject(JSON.parse(localStorage.getItem('gymDays') || '{}')),
@@ -78,21 +120,29 @@ export default function App() {
               trackerDays: {},
               migration: { source: 'legacy-localStorage', completedAt: new Date().toISOString() }
             }
-            await setDoc(ref,{...legacy, updatedAt: serverTimestamp()})
-            setData({...emptyData(),...legacy})
+            setDoc(ref,{...legacy, updatedAt: serverTimestamp()},{merge:true}).then(() => setSyncState('saved')).catch(e => {
+              setSyncState('error')
+              setError(`Sync failed: ${e.message}`)
+            })
+            const migrated = {...emptyData(),...legacy}
+            currentData.current = migrated
+            setData(migrated)
           } else {
             const cloud = snap.data()
-            setData({...emptyData(),...cloud, sections: normalizeSections(cloud.sections), trackerDays: safeObject(cloud.trackerDays)})
+            const loaded = {...emptyData(),...cloud, sections: normalizeSections(cloud.sections), trackerDays: safeObject(cloud.trackerDays)}
+            currentData.current = loaded
+            setData(loaded)
           }
           setCloudReady(true)
-          setSyncState('saved')
+          setSyncState(initializingDocument || snap.metadata.fromCache ? 'syncing' : 'saved')
           return
         }
         // Ignore local pending-write snapshots; local state is already current.
         if (snap.exists() && !snap.metadata.hasPendingWrites) {
-          remoteUpdate.current = true
           const cloud = snap.data()
-          setData(prev => ({...prev,...cloud, sections: normalizeSections(cloud.sections || prev.sections), trackerDays: safeObject(cloud.trackerDays || prev.trackerDays)}))
+          const merged = {...currentData.current,...cloud, sections: normalizeSections(cloud.sections || currentData.current.sections), trackerDays: safeObject(cloud.trackerDays || currentData.current.trackerDays)}
+          currentData.current = merged
+          setData(merged)
           setCloudReady(true)
           setSyncState('saved')
         }
@@ -108,21 +158,13 @@ export default function App() {
     document.body.classList.toggle('light-theme',data.theme === 'light')
   }, [data.theme])
 
-  useEffect(() => {
-    if (!user || !cloudReady || !db) return
-    if (remoteUpdate.current) { remoteUpdate.current = false; return }
-    setSyncState('syncing')
-    const timer = setTimeout(async () => {
-      try {
-        const { updatedAt, ...payload } = data
-        await setDoc(doc(db,'users',user.uid,'tracker','main'),{...payload,updatedAt:serverTimestamp()})
-        setSyncState('saved')
-      } catch(e) { setSyncState('error'); setError(`Sync failed: ${e.message}`) }
-    },450)
-    return () => clearTimeout(timer)
-  }, [data,user,cloudReady])
-
-  const update = (patch) => setData(prev => ({...prev,...patch}))
+  const update = (patch) => {
+    const before = currentData.current
+    const next = {...before,...patch}
+    currentData.current = next
+    setData(next)
+    persistChanges(before,next)
+  }
   const activeSections = data.sections.filter(s => !s.archived)
   const activeTracker = activeSections.find(s => s.id === activeTrackerId) || activeSections[0] || defaultSections[0]
   const sectionName = (id, fallback) => data.sections.find(s => s.id === id)?.name || fallback
@@ -132,14 +174,15 @@ export default function App() {
   const activeTrackerDays = Object.keys(activeTracker.id === 'gym' ? data.gymDays : (data.trackerDays?.[activeTracker.id] || {}))
     .filter(k => isMarked(k, activeTracker.id))
   const toggleTrackerDay = (key) => {
-    if (activeTracker.id === 'gym') update({gymDays:{...data.gymDays,[key]:!data.gymDays[key]}})
-    else update({trackerDays:{...(data.trackerDays || {}),[activeTracker.id]:{...(data.trackerDays?.[activeTracker.id] || {}),[key]:!data.trackerDays?.[activeTracker.id]?.[key]}}})
+    const latest = currentData.current
+    if (activeTracker.id === 'gym') update({gymDays:{...latest.gymDays,[key]:!latest.gymDays[key]}})
+    else update({trackerDays:{...(latest.trackerDays || {}),[activeTracker.id]:{...(latest.trackerDays?.[activeTracker.id] || {}),[key]:!latest.trackerDays?.[activeTracker.id]?.[key]}}})
   }
-  const updateLog = (field,value) => update({[field]:{...data[field],[selectedDate]:value}})
+  const updateLog = (field,value) => update({[field]:{...currentData.current[field],[selectedDate]:value}})
   const setTrackerNote = (value) => {
     if (activeTracker.id === 'gym') updateLog('workoutLogs',value)
     else if (activeTracker.id === 'food') updateLog('foodLogs',value)
-    else update({dailyEntries:{...data.dailyEntries,[selectedDate]:{...(data.dailyEntries[selectedDate] || {}),[activeTracker.id]:value}}})
+    else update({dailyEntries:{...currentData.current.dailyEntries,[selectedDate]:{...(currentData.current.dailyEntries[selectedDate] || {}),[activeTracker.id]:value}}})
   }
   const trackerNote = activeTracker.id === 'gym' ? (data.workoutLogs[selectedDate] || '')
     : activeTracker.id === 'food' ? (data.foodLogs[selectedDate] || '')
@@ -194,8 +237,11 @@ export default function App() {
       if (!confirm('Import this backup and replace the current cloud tracker data? This cannot be undone. Export your current data first.')) return
       const next={...emptyData(),...parsed}
       delete next.exportedAt; delete next.updatedAt
-      update(next)
-      setBackupMessage('Backup imported. It will sync to your account.')
+      const before = currentData.current
+      currentData.current = next
+      setData(next)
+      persistChanges(before,next)
+      setBackupMessage('Backup imported. It is syncing to your account.')
     } catch(e) { setBackupMessage(e.message) }
   }
   const handleLogin = async () => {
@@ -203,7 +249,7 @@ export default function App() {
     try { await signInWithPopup(auth,googleProvider) }
     catch(e) { setError(e.code === 'auth/unauthorized-domain' ? 'Add this website domain to Firebase Authentication → Settings → Authorized domains.' : e.message) }
   }
-  const handleLogout = async () => { await signOut(auth); setData(emptyData()); setCloudReady(false); setView('dashboard') }
+  const handleLogout = async () => { await signOut(auth); const cleared=emptyData(); currentData.current=cleared; setData(cleared); setCloudReady(false); setView('dashboard') }
 
   if (!configured) return <SetupScreen />
   if (authLoading) return <div className="center-screen"><LoaderCircle className="spin"/><p>Checking your account…</p></div>
